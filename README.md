@@ -120,6 +120,9 @@ docker compose exec rmq3 rabbitmq-plugins enable rabbitmq_prometheus
 * **Grafana Dashboard:** `http://localhost:3000` *(default: `admin` / `admin`)*
 * **Prometheus:** `http://localhost:9090`
 * **RabbitMQ Management UI:** `http://localhost:15672`
+* **Dashboard Uji UAS:** `http://localhost:8090` (dibangun otomatis bersama Compose)
+
+Dashboard Uji UAS menyediakan tombol untuk lima skenario di atas. Uji CDN membuat aset sintetisnya sendiri. Uji stateless menghentikan dua replika API untuk sementara, uji autoscaling mengirim submission nyata ke antrean, dan uji shard mengubah konfigurasi Citus; jalankan pada stack uji. Untuk DR, buka dashboard dari PC2, masukkan alamat IP LAN gateway PC1 dan PC2, mulai entri di PC1, tunggu 60 detik, matikan PC1 secara manual, lalu verifikasi di PC2. Jangan tutup atau mulai ulang dashboard sebelum verifikasi karena sesi sementara disimpan di memorinya. Pada PC1, override DR memublikasikan Citus melalui port host `15432` (port container tetap `5432`) agar tidak bentrok dengan PostgreSQL lokal. Skrip sinkronisasi PC2 memerlukan PostgreSQL client tools (`pg_dump`) dan memakai port `15432` secara default.
 
 ---
 

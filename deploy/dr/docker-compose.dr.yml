@@ -1,0 +1,15 @@
+﻿services:
+  citus_coordinator:
+    ports:
+      - "0.0.0.0:15432:5432"
+    networks:
+      backend-net:
+        aliases:
+          - postgres
+      frontend-net: {}
+  gateway1:
+    ports:
+      - "0.0.0.0:8000:80"
+  minio:
+    ports:
+      - "0.0.0.0:9000:9000"

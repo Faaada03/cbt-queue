@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import select
+import socket
 import threading
 import time
 from contextlib import asynccontextmanager, contextmanager
@@ -72,7 +73,7 @@ DLQ_QUEUE = Queue(
 celery_app = Celery("tasks", broker=os.environ["CELERY_BROKER_URL"])
 celery_app.conf.update(
     broker_transport_options={"confirm_publish": True},
-    broker_pool_limit=10,
+    broker_pool_limit=50,
     task_default_queue="celery",
     task_default_exchange="celery",
     task_default_routing_key="celery",
@@ -240,6 +241,12 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="CBT Queue Ingestion API", lifespan=lifespan)
 
+@app.middleware("http")
+async def handled_by_header(request, call_next):
+    response = await call_next(request)
+    response.headers["X-Handled-By"] = socket.gethostname()
+    return response
+
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 if STATIC_DIR.is_dir():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -268,13 +275,18 @@ async def health():
     return {"status": "ok", "node": NODE_NAME}
 
 
+@app.get("/health")
+async def health_check():
+    return {"status": "ok", "node": NODE_NAME}
+
+
 @app.post("/login")
 async def login(body: LoginRequest):
     if body.password != DEMO_PASSWORD:
         raise HTTPException(status_code=401, detail="login gagal")
     exp = int(time.time()) + 7200
     token = jwt.encode({"sub": body.student_id, "exp": exp}, SECRET, algorithm="HS256")
-    return {"token": token, "node": NODE_NAME}
+    return {"token": token, "access_token": token, "node": NODE_NAME}
 
 
 @app.get("/soal")

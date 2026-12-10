@@ -4,7 +4,7 @@ x-app-limits: &app_limits
   deploy:
     resources:
       limits:
-        cpus: '0.25'
+        cpus: '0.50'
         memory: 256M
 
 x-gateway-limits: &gateway_limits
@@ -31,7 +31,7 @@ x-api-common: &api_common
     PG_USER: role_api
     PG_PASSWORD: ${PG_PASSWORD}
     PG_API_PASSWORD: ${PG_API_PASSWORD:-}
-    PG_DIRECT_HOST: postgres
+    PG_DIRECT_HOST: citus_coordinator
     PG_DIRECT_PORT: "5432"
     DB_TX_TIMEOUT_MS: ${DB_TX_TIMEOUT_MS:-5000}
     REDIS_HOST: redis
@@ -60,9 +60,8 @@ services:
     ports:
       - "8000:80"
     depends_on:
-      - api1
-      - api2
-      - api3
+      - api
+      - cdn
     networks:
       - frontend-net
       - backend-net
@@ -76,36 +75,17 @@ services:
     ports:
       - "8001:80"
     depends_on:
-      - api1
-      - api2
-      - api3
+      - api
+      - cdn
     networks:
       - frontend-net
       - backend-net
     restart: unless-stopped
     <<: *gateway_limits
 
-  # --- LAYER 2: FASTAPI POOL ACTIVE-ACTIVE (3 NODE STATELESS) ---
-  api1:
+  # --- LAYER 2: FASTAPI POOL (scale with docker compose --scale api=N) ---
+  api:
     <<: *api_common
-    environment:
-      <<: *api_env
-      NODE_NAME: api-1
-      CELERY_BROKER_URL: amqp://${RMQ_USER}:${RMQ_PASS}@rmq1:5672//;amqp://${RMQ_USER}:${RMQ_PASS}@rmq2:5672//;amqp://${RMQ_USER}:${RMQ_PASS}@rmq3:5672//
-
-  api2:
-    <<: *api_common
-    environment:
-      <<: *api_env
-      NODE_NAME: api-2
-      CELERY_BROKER_URL: amqp://${RMQ_USER}:${RMQ_PASS}@rmq2:5672//;amqp://${RMQ_USER}:${RMQ_PASS}@rmq3:5672//;amqp://${RMQ_USER}:${RMQ_PASS}@rmq1:5672//
-
-  api3:
-    <<: *api_common
-    environment:
-      <<: *api_env
-      NODE_NAME: api-3
-      CELERY_BROKER_URL: amqp://${RMQ_USER}:${RMQ_PASS}@rmq3:5672//;amqp://${RMQ_USER}:${RMQ_PASS}@rmq1:5672//;amqp://${RMQ_USER}:${RMQ_PASS}@rmq2:5672//
 
   # --- LAYER 2B: REDIS CACHE (SOAL & KUNCI JAWABAN + EVENT INVALIDATION) ---
   redis:
@@ -125,34 +105,88 @@ services:
           cpus: '0.15'
           memory: 256M
 
-  # --- LAYER 3: PGBOUNCER & POSTGRESQL (MAX 100 CONNECTIONS, LEAST-PRIVILEGE ROLES) ---
-  postgres:
-    image: postgres:16-alpine
+  # --- LAYER 3: CITUS COORDINATOR + TWO WORKERS ---
+  citus_coordinator:
+    image: citusdata/citus:12.1
     command: postgres -c max_connections=100 -c synchronous_commit=on
     environment:
       POSTGRES_USER: cbt
       POSTGRES_PASSWORD: ${PG_PASSWORD}
       POSTGRES_DB: cbt
+      PGPASSWORD: ${PG_PASSWORD}
       PG_API_PASSWORD: ${PG_API_PASSWORD:-}
       PG_WORKER_PASSWORD: ${PG_WORKER_PASSWORD:-}
+    depends_on:
+      pg_shard_1:
+        condition: service_healthy
+      pg_shard_2:
+        condition: service_healthy
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - citusdata:/var/lib/postgresql/data
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
       - ./db/02_set_role_passwords.sh:/docker-entrypoint-initdb.d/02_set_role_passwords.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U cbt"]
       interval: 5s
       timeout: 5s
-      retries: 10
+      retries: 20
     networks:
-      - backend-net
+      backend-net:
+        aliases:
+          - postgres
+    restart: unless-stopped
+    <<: *infra_limits
+
+  pg_shard_1:
+    image: citusdata/citus:12.1
+    environment:
+      POSTGRES_USER: cbt
+      POSTGRES_PASSWORD: ${PG_PASSWORD}
+      POSTGRES_DB: cbt
+    volumes:
+      - pgshard1data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cbt"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [backend-net]
+    restart: unless-stopped
+    <<: *infra_limits
+
+  pg_shard_2:
+    image: citusdata/citus:12.1
+    environment:
+      POSTGRES_USER: cbt
+      POSTGRES_PASSWORD: ${PG_PASSWORD}
+      POSTGRES_DB: cbt
+    volumes:
+      - pgshard2data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cbt"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [backend-net]
+    restart: unless-stopped
+    <<: *infra_limits
+
+  pg_shard_3:
+    image: citusdata/citus:12.1
+    environment:
+      POSTGRES_USER: cbt
+      POSTGRES_PASSWORD: ${PG_PASSWORD}
+      POSTGRES_DB: cbt
+    volumes:
+      - pgshard3data:/var/lib/postgresql/data
+    networks: [backend-net]
     restart: unless-stopped
     <<: *infra_limits
 
   pgbouncer:
     image: edoburu/pgbouncer:latest
     environment:
-      DB_HOST: postgres
+      DB_HOST: citus_coordinator
       DB_PORT: "5432"
       DB_USER: cbt
       DB_PASSWORD: ${PG_PASSWORD}
@@ -166,7 +200,7 @@ services:
       AUTH_QUERY: "SELECT rolname, rolpassword FROM pg_authid WHERE rolname=$$1"
       ADMIN_USERS: cbt
     depends_on:
-      postgres:
+      citus_coordinator:
         condition: service_healthy
     networks:
       - backend-net
@@ -275,6 +309,84 @@ services:
     restart: unless-stopped
     <<: *app_limits
 
+  minio:
+    image: ghcr.io/projekt-manager-org/minio:RELEASE.2025-09-07T16-13-09Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-cbtminio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-cbtminiochangeme}
+    volumes:
+      - miniodata:/data
+    networks: [backend-net]
+    restart: unless-stopped
+    <<: *infra_limits
+
+  minio-init:
+    image: ghcr.io/projekt-manager-org/mc:RELEASE.2025-08-13T08-35-41Z
+    depends_on:
+      - minio
+    entrypoint: ["/bin/sh", "-c"]
+    command: >-
+      until mc alias set local http://minio:9000 "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}"; do sleep 2; done;
+      mc mb --ignore-existing local/cbt-assets;
+      mc anonymous set download local/cbt-assets;
+      printf 'CBT CDN asset test\n' >/tmp/asset-test.txt;
+      mc cp /tmp/asset-test.txt local/cbt-assets/asset-test.txt
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-cbtminio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-cbtminiochangeme}
+    networks: [backend-net]
+    restart: "no"
+
+  cdn:
+    image: nginx:alpine
+    volumes:
+      - ./cdn/nginx-cdn.conf:/etc/nginx/nginx.conf:ro
+      - cdncache:/var/cache/nginx
+    depends_on: [minio]
+    networks: [backend-net]
+    restart: unless-stopped
+    <<: *gateway_limits
+
+  autoscaler:
+    build: ./autoscaler
+    environment:
+      RMQ_USER: ${RMQ_USER}
+      RMQ_PASS: ${RMQ_PASS}
+      PG_PASSWORD: ${PG_PASSWORD}
+      COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:-cbt-queue}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on: [rmq1, citus_coordinator]
+    networks: [backend-net]
+    restart: unless-stopped
+    <<: *app_limits
+
+  # --- LOCAL UAS TEST DASHBOARD (bound to localhost only) ---
+  ops-dashboard:
+    build: ./ops-dashboard
+    environment:
+      COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:-cbt-queue}
+      RMQ_USER: ${RMQ_USER}
+      RMQ_PASS: ${RMQ_PASS}
+      PG_PASSWORD: ${PG_PASSWORD}
+      DEMO_PASSWORD: ${DEMO_PASSWORD}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-cbtminio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-cbtminiochangeme}
+      TEST_GATEWAY: http://gateway1
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    ports:
+      - "127.0.0.1:8090:8090"
+    depends_on:
+      - gateway1
+      - citus_coordinator
+    networks:
+      - backend-net
+      - frontend-net
+    restart: unless-stopped
+    <<: *app_limits
+
   # --- LAYER 6: MONITORING (DOCKER EXPORTER, CADVISOR, PROMETHEUS, GRAFANA) ---
   docker_exporter:
     build: ./exporter
@@ -348,7 +460,13 @@ networks:
     internal: true
 
 volumes:
-  pgdata:
+  pgdata: # volume PostgreSQL lama, dipertahankan tanpa perubahan
+  citusdata:
+  pgshard1data:
+  pgshard2data:
+  pgshard3data:
+  miniodata:
+  cdncache:
   rmq1data:
   rmq2data:
   rmq3data:

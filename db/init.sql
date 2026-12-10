@@ -1,3 +1,5 @@
+CREATE EXTENSION IF NOT EXISTS citus;
+
 -- Skema Database CBT-Queue (Pertanyaan, Kunci Jawaban, Progres, Submissions, Results)
 -- Serta trigger NOTIFY untuk Event-Driven Cache Invalidation dan Least-Privilege Roles.
 
@@ -113,3 +115,11 @@ GRANT SELECT ON submissions, results TO role_api;
 GRANT SELECT ON answer_keys TO role_worker;
 GRANT SELECT, INSERT, UPDATE ON submissions, results TO role_worker;
 GRANT SELECT, UPDATE ON progress TO role_worker;
+
+-- Citus memakai student_id sebagai kunci pengguna (user_id) yang ada di aplikasi.
+SELECT citus_set_coordinator_host('citus_coordinator', 5432);
+SELECT citus_add_node('pg_shard_1', 5432);
+SELECT citus_add_node('pg_shard_2', 5432);
+SELECT create_distributed_table('progress', 'student_id', if_not_exists => true);
+SELECT create_distributed_table('submissions', 'student_id', if_not_exists => true);
+SELECT create_distributed_table('results', 'student_id', if_not_exists => true);
