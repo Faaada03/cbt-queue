@@ -1,0 +1,12 @@
+apiVersion: 1
+providers:
+  - name: CBT-Queue Dashboards
+    orgId: 1
+    folder: CBT-Queue
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 15
+    allowUiUpdates: true
+    options:
+      path: /etc/grafana/provisioning/dashboards
+      foldersFromFilesStructure: false

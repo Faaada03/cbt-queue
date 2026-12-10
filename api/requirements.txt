@@ -4,3 +4,4 @@ celery>=5.5
 psycopg2-binary
 PyJWT
 pydantic
+redis>=5.0

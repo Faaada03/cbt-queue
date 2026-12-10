@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CBT-Queue | Portal Ujian Berbasis Komputer</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; color: #1f2937; }
+    .card { border: 1px solid #e5e7eb; border-radius: 8px; padding: 1.25rem; background: #f9fafb; }
+    code { background: #e5e7eb; padding: 0.15rem 0.35rem; border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <h1>CBT-Queue Exam Portal</h1>
+  <div class="card">
+    <p>Layanan aset statis ini disajikan melalui <strong>Nginx Proxy Cache + Gzip</strong> untuk mengurangi beban backend API.</p>
+    <ul>
+      <li><code>POST /login</code> &mdash; Autentikasi JWT siswa</li>
+      <li><code>GET /soal?exam_id=UJIAN-01</code> &mdash; Ambil daftar soal (Redis HA Cache + Event Invalidation)</li>
+      <li><code>POST /answer</code> &mdash; Simpan progres jawaban persisten ke PostgreSQL</li>
+      <li><code>GET /progress?exam_id=UJIAN-01</code> &mdash; Cek progres dan skor ujian</li>
+      <li><code>POST /submit</code> &mdash; Kirim jawaban final (Pure Async ke RabbitMQ Quorum Queue, HTTP 202)</li>
+    </ul>
+  </div>
+</body>
+</html>

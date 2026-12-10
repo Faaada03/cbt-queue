@@ -1,8 +1,9 @@
+import os
 import time
 import requests
 
 GATEWAYS = ["http://localhost:8000", "http://localhost:8001"]
-PASSWORD = "cbt123"
+PASSWORD = os.environ.get("DEMO_PASSWORD", "cbt123")
 
 
 def get_jwt_token() -> str:

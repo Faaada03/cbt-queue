@@ -5,6 +5,9 @@ scrape_configs:
   - job_name: cadvisor
     static_configs:
       - targets: ['cadvisor:8080']
+  - job_name: docker_exporter
+    static_configs:
+      - targets: ['docker_exporter:9104']
   - job_name: rabbitmq
     static_configs:
       - targets: ['rmq1:15692', 'rmq2:15692', 'rmq3:15692']

@@ -1,0 +1,75 @@
+# Templat Konfigurasi Patroni (PostgreSQL 16 HA + 3-Node etcd Witness Quorum)
+# Ganti scope/name/connect_address per node saat deploy pada VM masing-masing.
+
+scope: cbt-pg-shard1
+namespace: /cbt-db/
+name: pg-shard1-node1
+
+restapi:
+  listen: 0.0.0.0:8008
+  connect_address: pg-shard1-node1:8008
+
+etcd3:
+  hosts:
+    - etcd1:2379
+    - etcd2:2379
+    - etcd3:2379
+
+bootstrap:
+  dcs:
+    ttl: 30
+    loop_wait: 10
+    retry_timeout: 10
+    maximum_lag_on_failover: 1048576
+    synchronous_mode: true
+    synchronous_mode_strict: false
+    synchronous_node_count: 1
+    postgresql:
+      use_pg_rewind: true
+      use_slots: true
+      parameters:
+        max_connections: 100
+        shared_buffers: 128MB
+        work_mem: 4MB
+        synchronous_commit: "on"
+        wal_level: replica
+        hot_standby: "on"
+        max_wal_senders: 5
+        max_replication_slots: 5
+        archive_mode: "on"
+        archive_timeout: 60
+        archive_command: "/usr/local/bin/backup_wal.sh push-wal %p %f"
+        password_encryption: scram-sha-256
+        logging_collector: "on"
+        log_min_duration_statement: 1000
+
+  initdb:
+    - encoding: UTF8
+    - data-checksums
+    - auth-host: scram-sha-256
+
+  pg_hba:
+    - host replication replicator 10.0.0.0/8 scram-sha-256
+    - host all all 10.0.0.0/8 scram-sha-256
+    - host all all 172.16.0.0/12 scram-sha-256
+
+postgresql:
+  listen: 0.0.0.0:5432
+  connect_address: pg-shard1-node1:5432
+  data_dir: /var/lib/postgresql/data
+  bin_dir: /usr/local/bin
+  authentication:
+    replication:
+      username: replicator
+      password: ${PG_REPLICATOR_PASSWORD}
+    superuser:
+      username: cbt
+      password: ${PG_PASSWORD}
+  parameters:
+    unix_socket_directories: "/var/run/postgresql"
+
+tags:
+  nofailover: false
+  noloadbalance: false
+  clonefrom: false
+  nosync: false

@@ -1,17 +1,24 @@
 name: cbt-queue
 
-x-limits: &limits
+x-app-limits: &app_limits
   deploy:
     resources:
       limits:
         cpus: '0.25'
         memory: 256M
 
+x-gateway-limits: &gateway_limits
+  deploy:
+    resources:
+      limits:
+        cpus: '0.35'
+        memory: 256M
+
 x-infra-limits: &infra_limits
   deploy:
     resources:
       limits:
-        cpus: '0.75'
+        cpus: '0.25'
         memory: 512M
 
 x-api-common: &api_common
@@ -20,10 +27,21 @@ x-api-common: &api_common
     CELERY_BROKER_URL: amqp://${RMQ_USER}:${RMQ_PASS}@rmq1:5672//;amqp://${RMQ_USER}:${RMQ_PASS}@rmq2:5672//;amqp://${RMQ_USER}:${RMQ_PASS}@rmq3:5672//
     PG_HOST: pgbouncer
     PG_PORT: "5432"
+    PG_DB: cbt
+    PG_USER: role_api
     PG_PASSWORD: ${PG_PASSWORD}
+    PG_API_PASSWORD: ${PG_API_PASSWORD:-}
+    PG_DIRECT_HOST: postgres
+    PG_DIRECT_PORT: "5432"
+    DB_TX_TIMEOUT_MS: ${DB_TX_TIMEOUT_MS:-5000}
+    REDIS_HOST: redis
+    REDIS_PORT: "6379"
+    REDIS_TTL_SECONDS: ${REDIS_TTL_SECONDS:-300}
     JWT_SECRET: ${JWT_SECRET}
     DEMO_PASSWORD: ${DEMO_PASSWORD}
   depends_on:
+    redis:
+      condition: service_healthy
     pgbouncer:
       condition: service_started
     rmq1:
@@ -31,10 +49,10 @@ x-api-common: &api_common
   networks:
     - backend-net
   restart: unless-stopped
-  <<: *limits
+  <<: *app_limits
 
 services:
-  # --- LAYER 1: DUAL NGINX GATEWAY ---
+  # --- LAYER 1: DUAL NGINX GATEWAY (RATE LIMIT + PROXY CACHE + GZIP) ---
   gateway1:
     image: nginx:alpine
     volumes:
@@ -49,7 +67,7 @@ services:
       - frontend-net
       - backend-net
     restart: unless-stopped
-    <<: *limits
+    <<: *gateway_limits
 
   gateway2:
     image: nginx:alpine
@@ -65,9 +83,9 @@ services:
       - frontend-net
       - backend-net
     restart: unless-stopped
-    <<: *limits
+    <<: *gateway_limits
 
-  # --- LAYER 2: FASTAPI POOL ACTIVE-ACTIVE (3 NODE) ---
+  # --- LAYER 2: FASTAPI POOL ACTIVE-ACTIVE (3 NODE STATELESS) ---
   api1:
     <<: *api_common
     environment:
@@ -89,17 +107,38 @@ services:
       NODE_NAME: api-3
       CELERY_BROKER_URL: amqp://${RMQ_USER}:${RMQ_PASS}@rmq3:5672//;amqp://${RMQ_USER}:${RMQ_PASS}@rmq1:5672//;amqp://${RMQ_USER}:${RMQ_PASS}@rmq2:5672//
 
-  # --- LAYER 3: PGBOUNCER & POSTGRESQL (MAX 100 CONNECTIONS) ---
+  # --- LAYER 2B: REDIS CACHE (SOAL & KUNCI JAWABAN + EVENT INVALIDATION) ---
+  redis:
+    image: redis:7-alpine
+    command: redis-server --maxmemory 192mb --maxmemory-policy allkeys-lru --save "" --appendonly no
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - backend-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.15'
+          memory: 256M
+
+  # --- LAYER 3: PGBOUNCER & POSTGRESQL (MAX 100 CONNECTIONS, LEAST-PRIVILEGE ROLES) ---
   postgres:
     image: postgres:16-alpine
-    command: postgres -c max_connections=100
+    command: postgres -c max_connections=100 -c synchronous_commit=on
     environment:
       POSTGRES_USER: cbt
       POSTGRES_PASSWORD: ${PG_PASSWORD}
       POSTGRES_DB: cbt
+      PG_API_PASSWORD: ${PG_API_PASSWORD:-}
+      PG_WORKER_PASSWORD: ${PG_WORKER_PASSWORD:-}
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+      - ./db/02_set_role_passwords.sh:/docker-entrypoint-initdb.d/02_set_role_passwords.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U cbt"]
       interval: 5s
@@ -120,8 +159,11 @@ services:
       DB_NAME: cbt
       POOL_MODE: transaction
       MAX_CLIENT_CONN: 5000
-      DEFAULT_POOL_SIZE: 80
+      DEFAULT_POOL_SIZE: 40
+      MAX_DB_CONNECTIONS: 80
       AUTH_TYPE: scram-sha-256
+      AUTH_USER: cbt
+      AUTH_QUERY: "SELECT rolname, rolpassword FROM pg_authid WHERE rolname=$$1"
       ADMIN_USERS: cbt
     depends_on:
       postgres:
@@ -129,9 +171,13 @@ services:
     networks:
       - backend-net
     restart: unless-stopped
-    <<: *limits
+    deploy:
+      resources:
+        limits:
+          cpus: '0.10'
+          memory: 64M
 
-  # --- LAYER 4: RABBITMQ 3-NODE CLUSTER (QUORUM QUEUE) ---
+  # --- LAYER 4: RABBITMQ 3-NODE CLUSTER (QUORUM QUEUE + DLQ) ---
   rmq1:
     image: rabbitmq:3.13-management-alpine
     hostname: rmq1
@@ -141,6 +187,7 @@ services:
       RABBITMQ_DEFAULT_PASS: ${RMQ_PASS}
     volumes:
       - ./rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
       - rmq1data:/var/lib/rabbitmq
     ports:
       - "15672:15672"
@@ -149,7 +196,7 @@ services:
       interval: 15s
       timeout: 20s
       retries: 10
-      start_period: 60s
+      start_period: 90s
     networks:
       - backend-net
       - frontend-net
@@ -165,13 +212,14 @@ services:
       RABBITMQ_DEFAULT_PASS: ${RMQ_PASS}
     volumes:
       - ./rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
       - rmq2data:/var/lib/rabbitmq
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 15s
       timeout: 20s
       retries: 10
-      start_period: 60s
+      start_period: 90s
     networks:
       - backend-net
     restart: always
@@ -186,13 +234,14 @@ services:
       RABBITMQ_DEFAULT_PASS: ${RMQ_PASS}
     volumes:
       - ./rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
       - rmq3data:/var/lib/rabbitmq
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 15s
       timeout: 20s
       retries: 10
-      start_period: 60s
+      start_period: 90s
     networks:
       - backend-net
     restart: always
@@ -201,13 +250,22 @@ services:
   # --- LAYER 5: CELERY WORKER POOL (SCALE 2 S/D 6) ---
   celery_worker:
     build: ./worker
-    command: celery -A tasks worker --loglevel=info --concurrency=1
+    command: celery -A tasks worker -Q celery --loglevel=info --concurrency=1
     environment:
       CELERY_BROKER_URL: amqp://${RMQ_USER}:${RMQ_PASS}@rmq1:5672//;amqp://${RMQ_USER}:${RMQ_PASS}@rmq2:5672//;amqp://${RMQ_USER}:${RMQ_PASS}@rmq3:5672//
       PG_HOST: pgbouncer
       PG_PORT: "5432"
+      PG_DB: cbt
+      PG_USER: role_worker
       PG_PASSWORD: ${PG_PASSWORD}
+      PG_WORKER_PASSWORD: ${PG_WORKER_PASSWORD:-}
+      DB_TX_TIMEOUT_MS: ${DB_TX_TIMEOUT_MS:-5000}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_TTL_SECONDS: ${REDIS_TTL_SECONDS:-300}
     depends_on:
+      redis:
+        condition: service_healthy
       pgbouncer:
         condition: service_started
       rmq1:
@@ -215,9 +273,25 @@ services:
     networks:
       - backend-net
     restart: unless-stopped
-    <<: *limits
+    <<: *app_limits
 
-  # --- LAYER 6: MONITORING ---
+  # --- LAYER 6: MONITORING (DOCKER EXPORTER, CADVISOR, PROMETHEUS, GRAFANA) ---
+  docker_exporter:
+    build: ./exporter
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    ports:
+      - "9104:9104"
+    networks:
+      - backend-net
+      - frontend-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.10'
+          memory: 128M
+
   cadvisor:
     image: gcr.io/cadvisor/cadvisor:v0.49.1
     volumes:
@@ -231,7 +305,7 @@ services:
       - backend-net
       - frontend-net
     restart: unless-stopped
-    <<: *limits
+    <<: *app_limits
 
   prometheus:
     image: prom/prometheus:latest
@@ -239,25 +313,33 @@ services:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
     ports:
       - "9090:9090"
+    depends_on:
+      - cadvisor
+      - docker_exporter
     networks:
       - backend-net
       - frontend-net
     restart: unless-stopped
-    <<: *limits
+    <<: *app_limits
 
   grafana:
     image: grafana/grafana:latest
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GF_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GF_ADMIN_PASS:-admin}
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/provisioning/dashboards/cbt-queue-dashboard.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
     ports:
       - "3000:3000"
+    depends_on:
+      - prometheus
     networks:
       - backend-net
       - frontend-net
     restart: unless-stopped
-    deploy:
-      resources:
-        limits:
-          cpus: '0.25'
-          memory: 512M
+    <<: *infra_limits
+
 networks:
   frontend-net:
     driver: bridge

@@ -1,0 +1,569 @@
+# Blueprint Target Produksi CBT-Queue (29-33 Node, 5.55-6.55 CPU, 7.31-8.31 GB RAM)
+# Catatan: Pada lingkungan produksi penuh, setiap lapisan disebar pada host/VM terpisah
+# dengan VLAN isolasi untuk DMZ Honeypot dan host Off-Site DR untuk Backup Server.
+
+name: cbt-queue-prod
+
+services:
+  # --- 1. EDGE GATEWAY POOL (2 NODE: NGINX + MODSECURITY WAF + KEEPALIVED VIP + PROXY CACHE) ---
+  edge1:
+    image: owasp/modsecurity-crs:nginx-alpine
+    cap_add:
+      - NET_ADMIN
+      - NET_BROADCAST
+      - NET_RAW
+    volumes:
+      - ./nginx-edge.conf:/etc/nginx/nginx.conf:ro
+      - ./keepalived.conf:/etc/keepalived/keepalived.conf:ro
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on:
+      - api1
+      - api2
+      - api3
+      - cdn1
+      - cdn2
+    networks:
+      - edge-net
+      - dmz-honeypot-net
+      - app-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.35'
+          memory: 256M
+
+  edge2:
+    image: owasp/modsecurity-crs:nginx-alpine
+    cap_add:
+      - NET_ADMIN
+      - NET_BROADCAST
+      - NET_RAW
+    volumes:
+      - ./nginx-edge.conf:/etc/nginx/nginx.conf:ro
+      - ./keepalived.conf:/etc/keepalived/keepalived.conf:ro
+    depends_on:
+      - api1
+      - api2
+      - api3
+      - cdn1
+      - cdn2
+    networks:
+      - edge-net
+      - dmz-honeypot-net
+      - app-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.35'
+          memory: 256M
+
+  # --- 2. HONEYPOT (1 NODE, DMZ / VLAN TERPISAH) ---
+  honeypot:
+    image: nginx:alpine
+    networks:
+      - dmz-honeypot-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.10'
+          memory: 128M
+
+  # --- 3. CDN EDGE CACHE HA (2 NODE) ---
+  cdn1:
+    image: nginx:alpine
+    depends_on:
+      - minio1
+      - minio2
+    networks:
+      - app-net
+      - storage-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.15'
+          memory: 128M
+
+  cdn2:
+    image: nginx:alpine
+    depends_on:
+      - minio1
+      - minio2
+    networks:
+      - app-net
+      - storage-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.15'
+          memory: 128M
+
+  # --- 4. OBJECT STORAGE MINIO / S3 MIRROR HA (2 NODE) ---
+  minio1:
+    image: minio/minio:latest
+    command: server http://minio{1...2}/data
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change_me_minio}
+    volumes:
+      - minio1data:/data
+    networks:
+      - storage-net
+      - backup-dr-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.20'
+          memory: 256M
+
+  minio2:
+    image: minio/minio:latest
+    command: server http://minio{1...2}/data
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change_me_minio}
+    volumes:
+      - minio2data:/data
+    networks:
+      - storage-net
+      - backup-dr-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.20'
+          memory: 256M
+
+  # --- 5. API POOL STATELESS (3 NODE FASTAPI) ---
+  api1:
+    build: ../../api
+    environment:
+      NODE_NAME: api-1
+      PG_HOST: pgbouncer1
+      PG_PORT: "5432"
+      PG_USER: role_api
+      PG_PASSWORD: ${PG_API_PASSWORD}
+      PG_DIRECT_HOST: db-router1
+      PG_DIRECT_PORT: "5433"
+      REDIS_HOST: redis-master
+      REDIS_PORT: "6379"
+      CELERY_BROKER_URL: amqp://${RMQ_USER}:${RMQ_PASS}@rmq1:5672//;amqp://${RMQ_USER}:${RMQ_PASS}@rmq2:5672//;amqp://${RMQ_USER}:${RMQ_PASS}@rmq3:5672//
+      JWT_SECRET: ${JWT_SECRET}
+      DEMO_PASSWORD: ${DEMO_PASSWORD}
+    networks:
+      - app-net
+      - db-net
+      - mq-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 256M
+
+  api2:
+    build: ../../api
+    environment:
+      NODE_NAME: api-2
+      PG_HOST: pgbouncer2
+      PG_PORT: "5432"
+      PG_USER: role_api
+      PG_PASSWORD: ${PG_API_PASSWORD}
+      PG_DIRECT_HOST: db-router2
+      PG_DIRECT_PORT: "5433"
+      REDIS_HOST: redis-master
+      REDIS_PORT: "6379"
+      CELERY_BROKER_URL: amqp://${RMQ_USER}:${RMQ_PASS}@rmq2:5672//;amqp://${RMQ_USER}:${RMQ_PASS}@rmq3:5672//;amqp://${RMQ_USER}:${RMQ_PASS}@rmq1:5672//
+      JWT_SECRET: ${JWT_SECRET}
+      DEMO_PASSWORD: ${DEMO_PASSWORD}
+    networks:
+      - app-net
+      - db-net
+      - mq-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 256M
+
+  api3:
+    build: ../../api
+    environment:
+      NODE_NAME: api-3
+      PG_HOST: pgbouncer1
+      PG_PORT: "5432"
+      PG_USER: role_api
+      PG_PASSWORD: ${PG_API_PASSWORD}
+      PG_DIRECT_HOST: db-router1
+      PG_DIRECT_PORT: "5433"
+      REDIS_HOST: redis-master
+      REDIS_PORT: "6379"
+      CELERY_BROKER_URL: amqp://${RMQ_USER}:${RMQ_PASS}@rmq3:5672//;amqp://${RMQ_USER}:${RMQ_PASS}@rmq1:5672//;amqp://${RMQ_USER}:${RMQ_PASS}@rmq2:5672//
+      JWT_SECRET: ${JWT_SECRET}
+      DEMO_PASSWORD: ${DEMO_PASSWORD}
+    networks:
+      - app-net
+      - db-net
+      - mq-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 256M
+
+  # --- 6. REDIS HA (2 NODE: MASTER + REPLICA) ---
+  redis-master:
+    image: redis:7-alpine
+    command: redis-server --maxmemory 192mb --maxmemory-policy allkeys-lru
+    networks:
+      - app-net
+      - mq-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.15'
+          memory: 256M
+
+  redis-replica:
+    image: redis:7-alpine
+    command: redis-server --replicaof redis-master 6379 --maxmemory 192mb --maxmemory-policy allkeys-lru
+    depends_on:
+      - redis-master
+    networks:
+      - app-net
+      - mq-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.15'
+          memory: 256M
+
+  # --- 7. DB ROUTER POOL (2 NODE: HAPROXY PATRONI-AWARE + SHARDING + RYOW) ---
+  db-router1:
+    image: haproxy:2.9-alpine
+    volumes:
+      - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    networks:
+      - db-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.10'
+          memory: 64M
+
+  db-router2:
+    image: haproxy:2.9-alpine
+    volumes:
+      - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    networks:
+      - db-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.10'
+          memory: 64M
+
+  # --- 8. PGBOUNCER POOL (2 NODE HA TRANSACTION POOLER, <=40 CONN/NODE, <=80/SHARD) ---
+  pgbouncer1:
+    image: edoburu/pgbouncer:latest
+    environment:
+      DB_HOST: db-router1
+      DB_PORT: "5433"
+      DB_USER: cbt
+      DB_PASSWORD: ${PG_PASSWORD}
+      DB_NAME: cbt
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: 5000
+      DEFAULT_POOL_SIZE: 20
+      MAX_DB_CONNECTIONS: 40
+      AUTH_TYPE: scram-sha-256
+      AUTH_USER: cbt
+      AUTH_QUERY: "SELECT rolname, rolpassword FROM pg_authid WHERE rolname=$$1"
+    depends_on:
+      - db-router1
+    networks:
+      - db-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.10'
+          memory: 64M
+
+  pgbouncer2:
+    image: edoburu/pgbouncer:latest
+    environment:
+      DB_HOST: db-router2
+      DB_PORT: "5433"
+      DB_USER: cbt
+      DB_PASSWORD: ${PG_PASSWORD}
+      DB_NAME: cbt
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: 5000
+      DEFAULT_POOL_SIZE: 20
+      MAX_DB_CONNECTIONS: 40
+      AUTH_TYPE: scram-sha-256
+      AUTH_USER: cbt
+      AUTH_QUERY: "SELECT rolname, rolpassword FROM pg_authid WHERE rolname=$$1"
+    depends_on:
+      - db-router2
+    networks:
+      - db-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.10'
+          memory: 64M
+
+  # --- 9. POSTGRESQL SHARDED CLUSTER (2 SHARD x 2 NODE = 4 NODE PATRONI + PG16) ---
+  pg-shard1-node1:
+    image: postgres:16-alpine
+    volumes:
+      - ./patroni.yml:/etc/patroni/patroni.yml:ro
+      - ./backup_wal.sh:/usr/local/bin/backup_wal.sh:ro
+      - pg_s1_n1:/var/lib/postgresql/data
+    networks:
+      - db-net
+      - backup-dr-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 512M
+
+  pg-shard1-node2:
+    image: postgres:16-alpine
+    volumes:
+      - ./patroni.yml:/etc/patroni/patroni.yml:ro
+      - ./backup_wal.sh:/usr/local/bin/backup_wal.sh:ro
+      - pg_s1_n2:/var/lib/postgresql/data
+    networks:
+      - db-net
+      - backup-dr-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 512M
+
+  pg-shard2-node1:
+    image: postgres:16-alpine
+    volumes:
+      - ./patroni.yml:/etc/patroni/patroni.yml:ro
+      - ./backup_wal.sh:/usr/local/bin/backup_wal.sh:ro
+      - pg_s2_n1:/var/lib/postgresql/data
+    networks:
+      - db-net
+      - backup-dr-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 512M
+
+  pg-shard2-node2:
+    image: postgres:16-alpine
+    volumes:
+      - ./patroni.yml:/etc/patroni/patroni.yml:ro
+      - ./backup_wal.sh:/usr/local/bin/backup_wal.sh:ro
+      - pg_s2_n2:/var/lib/postgresql/data
+    networks:
+      - db-net
+      - backup-dr-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 512M
+
+  # --- 10. PATRONI + ETCD QUORUM WITNESS (3 NODE GANJIL ANTI SPLIT-BRAIN) ---
+  etcd1:
+    image: quay.io/coreos/etcd:v3.5.14
+    command: >
+      etcd --name etcd1
+      --initial-advertise-peer-urls http://etcd1:2380
+      --listen-peer-urls http://0.0.0.0:2380
+      --listen-client-urls http://0.0.0.0:2379
+      --advertise-client-urls http://etcd1:2379
+      --initial-cluster etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
+      --initial-cluster-state new
+    networks:
+      - db-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.05'
+          memory: 64M
+
+  etcd2:
+    image: quay.io/coreos/etcd:v3.5.14
+    command: >
+      etcd --name etcd2
+      --initial-advertise-peer-urls http://etcd2:2380
+      --listen-peer-urls http://0.0.0.0:2380
+      --listen-client-urls http://0.0.0.0:2379
+      --advertise-client-urls http://etcd2:2379
+      --initial-cluster etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
+      --initial-cluster-state new
+    networks:
+      - db-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.05'
+          memory: 64M
+
+  etcd3:
+    image: quay.io/coreos/etcd:v3.5.14
+    command: >
+      etcd --name etcd3
+      --initial-advertise-peer-urls http://etcd3:2380
+      --listen-peer-urls http://0.0.0.0:2380
+      --listen-client-urls http://0.0.0.0:2379
+      --advertise-client-urls http://etcd3:2379
+      --initial-cluster etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
+      --initial-cluster-state new
+    networks:
+      - db-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.05'
+          memory: 64M
+
+  # --- 11. RABBITMQ CLUSTER (3 NODE QUORUM + DLQ) ---
+  rmq1:
+    image: rabbitmq:3.13-management-alpine
+    hostname: rmq1
+    volumes:
+      - ../../rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ../../rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+    networks:
+      - mq-net
+    restart: always
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 512M
+
+  rmq2:
+    image: rabbitmq:3.13-management-alpine
+    hostname: rmq2
+    volumes:
+      - ../../rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ../../rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+    networks:
+      - mq-net
+    restart: always
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 512M
+
+  rmq3:
+    image: rabbitmq:3.13-management-alpine
+    hostname: rmq3
+    volumes:
+      - ../../rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ../../rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+    networks:
+      - mq-net
+    restart: always
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 512M
+
+  # --- 12. CELERY WORKER POOL (SCALE 2 -> 6) ---
+  celery_worker:
+    build: ../../worker
+    command: celery -A tasks worker -Q celery --loglevel=info --concurrency=1
+    environment:
+      CELERY_BROKER_URL: amqp://${RMQ_USER}:${RMQ_PASS}@rmq1:5672//;amqp://${RMQ_USER}:${RMQ_PASS}@rmq2:5672//;amqp://${RMQ_USER}:${RMQ_PASS}@rmq3:5672//
+      PG_HOST: pgbouncer1
+      PG_PORT: "5432"
+      PG_USER: role_worker
+      PG_PASSWORD: ${PG_WORKER_PASSWORD}
+      REDIS_HOST: redis-master
+      REDIS_PORT: "6379"
+    networks:
+      - mq-net
+      - db-net
+    restart: unless-stopped
+    deploy:
+      replicas: 6
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 256M
+
+  # --- 13. BACKUP SERVER (1 NODE OFF-SITE DR PUSH-ONLY / IMMUTABLE) ---
+  backup-dr:
+    image: minio/minio:latest
+    command: server /dr-vault
+    volumes:
+      - ./backup_wal.sh:/usr/local/bin/backup_wal.sh:ro
+      - drvault:/dr-vault
+    networks:
+      - backup-dr-net
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.20'
+          memory: 256M
+
+networks:
+  edge-net:
+    driver: bridge
+  dmz-honeypot-net:
+    driver: bridge
+    internal: true
+  app-net:
+    driver: bridge
+    internal: true
+  storage-net:
+    driver: bridge
+    internal: true
+  db-net:
+    driver: bridge
+    internal: true
+  mq-net:
+    driver: bridge
+    internal: true
+  backup-dr-net:
+    driver: bridge
+    internal: true
+
+volumes:
+  minio1data:
+  minio2data:
+  pg_s1_n1:
+  pg_s1_n2:
+  pg_s2_n1:
+  pg_s2_n2:
+  drvault:
